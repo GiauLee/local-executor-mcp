@@ -186,6 +186,8 @@ local-executor-mcp/
 
 ---
 
+> Muốn dùng model khác (Qwen2.5-Coder, DeepSeek, R1-Distill…)? Xem [docs/MODEL_COMPARISON.md](docs/MODEL_COMPARISON.md).
+
 ## Chạy kiểm thử
 
 ```bash
