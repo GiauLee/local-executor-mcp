@@ -14,9 +14,10 @@ from typing import Any
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
-from agent_loop import ExecutorEngine  # noqa: E402
+from agent_loop import ExecutorEngine, _parse_fallback_tool_calls, _strip_think, run_react_turn  # noqa: E402
 from job_manager import AsyncJobManager  # noqa: E402
-from llm_client import LLMClient  # noqa: E402
+from llm_client import LLMClient, LLMClientError  # noqa: E402
+from model_profiles import get_profile, resolve_model  # noqa: E402
 from local_tools import WorkspaceToolbox  # noqa: E402
 from security import is_sensitive_file, redact_secrets, resolve_in_workdir, validate_command  # noqa: E402
 from server import MCPServer  # noqa: E402
@@ -345,6 +346,144 @@ class TestMCPv2Protocol(unittest.TestCase):
         client = LLMClient(base_url="http://127.0.0.1:8000/v1", backend_type="openai", api_key="test-key")
         self.assertEqual(client.backend_type, "openai")
         self.assertEqual(client.base_url, "http://127.0.0.1:8000/v1")
+
+
+class _EnvPatch:
+    def __init__(self, **kv: str | None) -> None:
+        self.kv = kv
+        self.old: dict[str, str | None] = {}
+
+    def __enter__(self) -> None:
+        for k, v in self.kv.items():
+            self.old[k] = os.environ.get(k)
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def __exit__(self, *exc: Any) -> None:
+        for k, v in self.old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+class TestModelProfiles(unittest.TestCase):
+    def test_strip_think(self) -> None:
+        self.assertEqual(_strip_think("<think>plan\nmore</think>\nDone."), "Done.")
+        self.assertEqual(_strip_think("a<think>x</think>b<think>y</think>c"), "abc")
+        self.assertEqual(_strip_think("answer<think>unterminated"), "answer")
+        self.assertEqual(_strip_think("plain"), "plain")
+        self.assertEqual(_strip_think(""), "")
+
+    def test_profile_matching_and_env_override(self) -> None:
+        with _EnvPatch(LOCAL_EXECUTOR_TEMPERATURE=None):
+            self.assertEqual(get_profile("deepseek-r1:14b").temperature, 0.6)
+            self.assertTrue(get_profile("deepseek-r1:14b").reasoning)
+            self.assertEqual(get_profile("qwen3-coder:30b").temperature, 0.1)
+            self.assertEqual(get_profile("qwen2.5-coder:14b").temperature, 0.2)
+            self.assertFalse(get_profile("deepseek-coder-v2:16b").native_tools)
+            self.assertEqual(get_profile("something-else"), get_profile(None))
+            self.assertTrue(get_profile("something-else").native_tools)
+        with _EnvPatch(LOCAL_EXECUTOR_TEMPERATURE="0.9"):
+            self.assertEqual(get_profile("qwen3-coder:30b").temperature, 0.9)
+            self.assertTrue(get_profile("deepseek-r1:14b").reasoning)
+
+    def test_resolve_model_priority(self) -> None:
+        with _EnvPatch(LOCAL_EXECUTOR_MODEL="base-model", LOCAL_EXECUTOR_MODEL_TESTER="tester-model"):
+            self.assertEqual(resolve_model("tester", "explicit"), "explicit")
+            self.assertEqual(resolve_model("tester"), "tester-model")
+            self.assertEqual(resolve_model("developer"), "base-model")
+            self.assertEqual(resolve_model(None), "base-model")
+
+    def test_job_manager_uses_role_model(self) -> None:
+        with tempfile.TemporaryDirectory() as td, _EnvPatch(
+            LOCAL_EXECUTOR_MODEL="base-model", LOCAL_EXECUTOR_MODEL_RESEARCHER="res-model"
+        ):
+            mgr = AsyncJobManager(client=FakeLLMClient([]), db_path=Path(td) / "j.db")  # type: ignore[arg-type]
+            try:
+                r = mgr.submit_task("look", td, role="researcher")
+                self.assertEqual(r["model"], "res-model")
+                mgr.cancel_task(r["job_id"])
+                d = mgr.submit_task("do", td, role="developer", model="override")
+                self.assertEqual(d["model"], "override")
+                mgr.get_task_status(d["job_id"], wait_sec=10)  # let the worker finish before the tmp dir goes
+                mgr.get_task_status(r["job_id"], wait_sec=1)
+            finally:
+                mgr.shutdown()
+
+    def test_think_stripped_from_history_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake = FakeLLMClient([{"message": {"role": "assistant", "content": "<think>hmm</think>All done."}}])
+            msgs: list[dict[str, Any]] = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+            res = run_react_turn(
+                client=fake, session_id="t", role="researcher", model="deepseek-r1:14b",  # type: ignore[arg-type]
+                workdir=Path(td).resolve(), allow_write=False, allow_shell=False, messages=msgs, max_steps=3,
+            )
+            self.assertEqual(res["summary"], "All done.")
+            self.assertNotIn("<think>", msgs[-1]["content"])
+
+    def test_prompt_based_tools_mode(self) -> None:
+        call = '<tool_call>{"name": "list_dir", "arguments": {"path": "."}}</tool_call>'
+        fence = 'Sure:\n```json\n{"name": "list_dir", "arguments": {"path": "."}}\n```'
+        self.assertEqual(len(_parse_fallback_tool_calls(fence)), 1)
+        for first in (call, fence):
+            with tempfile.TemporaryDirectory() as td:
+                fake = FakeLLMClient(
+                    [
+                        {"message": {"role": "assistant", "content": first}},
+                        {"message": {"role": "assistant", "content": "finished"}},
+                    ]
+                )
+                msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]
+                res = run_react_turn(
+                    client=fake, session_id="t", role="researcher", model="deepseek-coder-v2:16b",  # type: ignore[arg-type]
+                    workdir=Path(td).resolve(), allow_write=False, allow_shell=False, messages=msgs, max_steps=4,
+                )
+                self.assertEqual(res["summary"], "finished")
+                self.assertEqual(res["metrics"]["steps_used"], 2)
+                for c in fake.calls:
+                    self.assertIsNone(c["tools"])
+                self.assertIn("list_dir", fake.calls[0]["messages"][0]["content"])
+                self.assertIn("Tool result", fake.calls[1]["messages"][-1]["content"])
+
+    def test_native_mode_sends_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake = FakeLLMClient([{"message": {"role": "assistant", "content": "ok"}}])
+            run_react_turn(
+                client=fake, session_id="t", role="researcher", model="qwen3-coder:30b",  # type: ignore[arg-type]
+                workdir=Path(td).resolve(), allow_write=False, allow_shell=False,
+                messages=[{"role": "user", "content": "x"}], max_steps=2,
+            )
+            self.assertTrue(fake.calls[0]["tools"])
+
+    def test_temperature_in_payload_and_no_tools_error(self) -> None:
+        client = LLMClient(base_url="http://127.0.0.1:1", backend_type="ollama")
+        seen: dict[str, Any] = {}
+
+        def fake_req(method: str, path: str, payload: Any = None, timeout_sec: Any = None) -> dict[str, Any]:
+            seen.update(payload or {})
+            return {"message": {"role": "assistant", "content": "x"}}
+
+        client._request_json = fake_req  # type: ignore[method-assign]
+        with _EnvPatch(LOCAL_EXECUTOR_TEMPERATURE=None, LOCAL_EXECUTOR_NUM_CTX=None):
+            client.chat("deepseek-r1:14b", [{"role": "user", "content": "x"}])
+            self.assertEqual(seen["options"]["temperature"], 0.6)
+            client.chat("qwen2.5-coder:14b", [{"role": "user", "content": "x"}])
+            self.assertEqual(seen["options"]["temperature"], 0.2)
+        with _EnvPatch(LOCAL_EXECUTOR_TEMPERATURE="0.33", LOCAL_EXECUTOR_NUM_CTX="4096"):
+            client.chat("qwen3-coder:30b", [{"role": "user", "content": "x"}])
+            self.assertEqual(seen["options"]["temperature"], 0.33)
+            self.assertEqual(seen["options"]["num_ctx"], 4096)
+
+        def raise_400(*a: Any, **k: Any) -> dict[str, Any]:
+            raise LLMClientError('ollama HTTP 400 on /api/chat: {"error":"registry.ollama.ai/x does not support tools"}')
+
+        client._request_json = raise_400  # type: ignore[method-assign]
+        with self.assertRaises(LLMClientError) as ctx:
+            client.chat("x", [{"role": "user", "content": "x"}], tools=[{"type": "function"}])
+        self.assertIn("native_tools=False", str(ctx.exception))
 
 
 if __name__ == "__main__":

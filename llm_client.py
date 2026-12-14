@@ -12,6 +12,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from model_profiles import default_model, get_profile
+
 
 class LLMClientError(RuntimeError):
     """Raised when the inference server returns an error or cannot be reached."""
@@ -168,7 +170,7 @@ class LLMClient:
 
     def health(self, expected_model: str | None = None) -> dict[str, Any]:
         res_info = self.resource_status()
-        target = expected_model or os.environ.get("LOCAL_EXECUTOR_MODEL", "qwen3-coder-next-hpc")
+        target = expected_model or default_model()
 
         if self.backend_type == "openai":
             models_resp = self._request_json("GET", "/models", timeout_sec=10)
@@ -223,6 +225,16 @@ class LLMClient:
             return self._chat_openai(model, messages, tools, options)
         return self._chat_ollama(model, messages, tools, options)
 
+    @staticmethod
+    def _raise_if_no_tools(exc: LLMClientError, model: str, tools: list[dict[str, Any]] | None) -> None:
+        text = str(exc).lower()
+        if tools and "400" in text and "does not support tools" in text:
+            raise LLMClientError(
+                f"Model '{model}' does not support native tool calling. Choose a model with the 'tools' "
+                "capability (see `ollama show <model>`), or add its name prefix to model_profiles.py with "
+                "native_tools=False to use prompt-based tool calling."
+            ) from exc
+
     def _chat_ollama(
         self,
         model: str,
@@ -238,8 +250,11 @@ class LLMClient:
         if tools:
             payload["tools"] = tools
 
-        merged_options: dict[str, Any] = {"temperature": 0.1}
-        if os.environ.get("LOCAL_EXECUTOR_NUM_CTX"):
+        profile = get_profile(model)
+        merged_options: dict[str, Any] = {"temperature": profile.temperature}
+        if profile.num_ctx:
+            merged_options["num_ctx"] = profile.num_ctx
+        if os.environ.get("LOCAL_EXECUTOR_NUM_CTX"):  # env var always wins over the profile
             merged_options["num_ctx"] = int(os.environ["LOCAL_EXECUTOR_NUM_CTX"])
         if os.environ.get("LOCAL_EXECUTOR_NUM_THREAD"):
             merged_options["num_thread"] = int(os.environ["LOCAL_EXECUTOR_NUM_THREAD"])
@@ -247,7 +262,11 @@ class LLMClient:
             merged_options.update(options)
         payload["options"] = merged_options
 
-        res = self._request_json("POST", "/api/chat", payload=payload)
+        try:
+            res = self._request_json("POST", "/api/chat", payload=payload)
+        except LLMClientError as exc:
+            self._raise_if_no_tools(exc, model, tools)
+            raise
         if "error" in res:
             raise LLMClientError(f"Ollama chat error: {res['error']}")
         return res
@@ -280,13 +299,17 @@ class LLMClient:
         payload: dict[str, Any] = {
             "model": model,
             "messages": oai_msgs,
-            "temperature": (options or {}).get("temperature", 0.1),
+            "temperature": (options or {}).get("temperature", get_profile(model).temperature),
             "stream": False,
         }
         if tools:
             payload["tools"] = tools
 
-        res = self._request_json("POST", "/chat/completions", payload=payload)
+        try:
+            res = self._request_json("POST", "/chat/completions", payload=payload)
+        except LLMClientError as exc:
+            self._raise_if_no_tools(exc, model, tools)
+            raise
         choices = res.get("choices") or []
         if not choices:
             raise LLMClientError(f"OpenAI backend returned empty choices: {res}")

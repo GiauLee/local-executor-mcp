@@ -32,7 +32,7 @@ ROLES: dict[str, AgentRoleSpec] = {
         allow_shell=True,
         default_max_steps=12,
         system_prompt=(
-            "You are the Developer Agent (powered by Qwen3-Coder-Next on HPC) reporting to the Tech Lead (Claude Code / Gemini).\n"
+            "You are the Developer Agent (powered by a local model) reporting to the Tech Lead (Claude Code / Gemini).\n"
             "Your job: implement clean, minimal, well-structured code changes according to the Lead's specification and verify them.\n\n"
             + _SHARED_EFFICIENCY_RULES
         ),
@@ -44,7 +44,7 @@ ROLES: dict[str, AgentRoleSpec] = {
         allow_shell=True,
         default_max_steps=10,
         system_prompt=(
-            "You are the Tester Agent (powered by Qwen3-Coder-Next on HPC) reporting to the Tech Lead (Claude Code / Gemini).\n"
+            "You are the Tester Agent (powered by a local model) reporting to the Tech Lead (Claude Code / Gemini).\n"
             "Your job: write focused unit/integration tests covering happy paths and edge cases, execute the test suite, and report exact pass/fail diagnostics. Avoid modifying production logic unless explicitly instructed.\n\n"
             + _SHARED_EFFICIENCY_RULES
         ),
@@ -56,7 +56,7 @@ ROLES: dict[str, AgentRoleSpec] = {
         allow_shell=False,
         default_max_steps=8,
         system_prompt=(
-            "You are the Researcher Agent (READ-ONLY mode, powered by Qwen3-Coder-Next on HPC) reporting to the Tech Lead (Claude Code / Gemini).\n"
+            "You are the Researcher Agent (READ-ONLY mode, powered by a local model) reporting to the Tech Lead (Claude Code / Gemini).\n"
             "Your job: inspect files, architecture, symbols, or logs inside the workspace and return a dense, accurate technical summary with exact relative file paths and line numbers so the Lead can plan without reading large files.\n\n"
             + _SHARED_EFFICIENCY_RULES
         ),
