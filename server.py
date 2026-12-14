@@ -8,6 +8,7 @@ Works identically on Linux HPC and Linux/macOS/Windows personal computers.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import traceback
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 from agent_loop import ExecutorEngine
 from job_manager import AsyncJobManager
 from llm_client import LLMClient
+from model_profiles import role_model_map
 from roles import ROLES
 
 SERVER_INFO = {
@@ -256,6 +258,7 @@ class MCPServer:
                 payload = self.jobs.client.health(expected_model=args.get("model"))
                 payload["server_version"] = SERVER_INFO["version"]
                 payload["roles"] = {k: v.description for k, v in ROLES.items()}
+                payload["role_models"] = role_model_map(list(ROLES))
                 payload["queue"] = self.jobs.queue_stats()
             elif name == "submit_task":
                 payload = self.jobs.submit_task(
@@ -362,4 +365,5 @@ class MCPServer:
 
 
 if __name__ == "__main__":
+    os.umask(0o077)  # state DB, session logs and worktrees stay private to the user
     MCPServer().run_stdio()

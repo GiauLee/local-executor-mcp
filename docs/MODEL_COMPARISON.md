@@ -74,11 +74,41 @@ Nên đo **tỉ lệ task qua được test** thay vì đoán, vì worker sai nh
 - Local làm sai 2 lần thì chuyển về Lead (mở rộng `hpc_busy_fallback_to_lead`).
 - Giữ 1–2 model cố định trên GPU, tránh đổi model liên tục vì tốn thời gian nạp.
 
-## 7. Việc nên làm trong code (đề xuất)
+## 7. Việc đã làm trong code
 
-1. `model_profiles.py`: profile theo model (`temperature`, `num_ctx`, `native_tools`, `reasoning`).
-2. Lọc `<think>` trước khi lưu vào lịch sử.
-3. Chế độ tool qua prompt khi `native_tools=False`.
-4. Chọn model theo vai trò: `LOCAL_EXECUTOR_MODEL_DEVELOPER|TESTER|RESEARCHER`.
+1. `model_profiles.py`: profile theo model (`temperature`, `num_ctx`, `native_tools`, `reasoning`), khớp theo prefix; `LOCAL_EXECUTOR_TEMPERATURE` ghi đè temperature, `LOCAL_EXECUTOR_NUM_CTX` ghi đè `num_ctx`.
+2. Lọc `<think>...</think>` trước khi lưu vào lịch sử và summary (`message.thinking` của Ollama bị bỏ qua).
+3. Chế độ tool qua prompt khi `native_tools=False` (không gửi `tools=`, mô tả tool nằm trong system message). Parser đọc được cả `<tool_call>{json}</tool_call>` lẫn khối ```json.
+4. Chọn model theo vai trò: tham số `model` > `LOCAL_EXECUTOR_MODEL_<ROLE>` (`DEVELOPER|TESTER|RESEARCHER`) > `LOCAL_EXECUTOR_MODEL`. `executor_health` trả thêm `role_models`.
 5. Bỏ tên model ghi cứng trong `roles.py`.
-6. `scripts/bench_models.sh`: chạy cùng một task với nhiều model, ghi tỉ lệ thành công, số bước, tok/s.
+6. `scripts/bench_models.sh`: chạy cùng một bộ task với nhiều model, chấm bằng cách chạy unittest thật trong worktree.
+7. Khi Ollama trả HTTP 400 "does not support tools", lỗi báo rõ cách xử lý.
+
+## 8. Kết quả đo thực tế
+
+Cấu hình: Tesla P100 16GB x2, Ollama, Q4_K_M. Mỗi model chạy 3 task x 3 lần trên repo mẫu tự sinh (module DNA/FASTQ nhỏ + unittest). Vai trò `developer`, tối đa 15 bước. Pass = bộ unittest thật sự pass sau khi agent xong (không dựa vào lời tự báo của model).
+
+- T1: sửa 1 bug, đã chỉ rõ file.
+- T2: thêm 1 hàm kèm test (chấm bằng test ẩn).
+- T3: sửa bug ở 2 file, model tự tìm.
+
+| Model | Task | Trước: pass | Sau: pass | Sau: bước TB | Sau: thời gian TB (s) | Sau: tok/s |
+|---|---|---|---|---|---|---|
+| qwen3-coder:30b | T1 | 3/3 | 3/3 | 7.3 | 21.0 | 55.4 |
+| qwen3-coder:30b | T2 | 2/3 | 3/3 | 12.0 | 43.2 | 54.8 |
+| qwen3-coder:30b | T3 | 3/3 | 3/3 | 15.0 | 44.6 | 54.4 |
+| qwen2.5-coder:14b | T1 | 0/3 | 3/3 | 3.0 | 12.5 | 23.7 |
+| qwen2.5-coder:14b | T2 | 0/3 | 1/3 | 7.0 | 105.6 | 22.9 |
+| qwen2.5-coder:14b | T3 | 0/3 | 0/3 | 2.0 | 5.8 | 23.8 |
+| deepseek-r1:14b | T1 | 0/3 | 0/3 | 1.0 | 32.4 | 23.7 |
+| deepseek-r1:14b | T2 | 0/3 | 0/3 | 1.0 | 35.0 | 23.6 |
+| deepseek-r1:14b | T3 | 0/3 | 0/3 | 1.0 | 26.5 | 23.7 |
+
+Tổng: qwen3-coder:30b 8/9 -> 9/9; qwen2.5-coder:14b 0/9 -> 4/9; deepseek-r1:14b 0/9 -> 0/9.
+
+Nhận xét:
+- qwen2.5-coder trả lời tool call dưới dạng khối ```json trong `content` thay vì `tool_calls`; trước khi sửa parser, vòng lặp dừng ngay ở bước 1. Sau khi sửa, nó làm được task đơn giản nhưng dễ hỏi lại hoặc gọi tool sai tham số ở task khó.
+- deepseek-r1:14b không bao giờ gọi tool (chỉ trả lời văn bản và bịa ra bản sửa), kể cả khi thử chế độ tool qua prompt (thử 2 lượt, dừng sớm, không giữ lại). Không dùng cho agent có tool.
+- qwen3-coder:30b chạy ổn định; ở T3 thường dùng hết 15 bước dù test đã pass (tốn bước cho việc kiểm tra lặp lại).
+
+Model chọn theo vai trò (cấu hình bằng `LOCAL_EXECUTOR_MODEL_<ROLE>`): `developer`, `tester`, `researcher` đều dùng `qwen3-coder:30b`, vì là model duy nhất qua được cả 3 task với tỉ lệ cao. Model 14B nhẹ hơn chỉ nên dùng cho việc đọc đơn giản sau khi tự đo lại trên tác vụ thật.

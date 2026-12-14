@@ -14,6 +14,7 @@ from typing import Any
 
 from agent_loop import check_resources_or_busy_payload, load_context_files, run_react_turn
 from llm_client import LLMClient
+from model_profiles import resolve_model
 from roles import get_role
 from security import validate_workdir
 from worktree import create_worktree, remove_worktree
@@ -48,9 +49,8 @@ class AsyncJobManager:
         self.client = client or LLMClient()
         self.db_path = Path(db_path).expanduser() if db_path else _default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.default_model = default_model or os.environ.get(
-            "LOCAL_EXECUTOR_MODEL", "qwen3-coder-next-hpc"
-        )
+        self.default_model = default_model or resolve_model(None)
+        self._explicit_default = bool(default_model)
         self.concurrency = max(
             1, concurrency or int(os.environ.get("LOCAL_EXECUTOR_CONCURRENCY", "1"))
         )
@@ -136,7 +136,7 @@ class AsyncJobManager:
     ) -> dict[str, Any]:
         root = validate_workdir(workdir)
         role_spec = get_role(role)
-        chosen_model = model or self.default_model
+        chosen_model = model or (self.default_model if self._explicit_default else resolve_model(role_spec.name))
         job_id = f"{role_spec.name[:3]}-{uuid.uuid4().hex[:8]}"
 
         # Fail-Fast HPC Resource Check before creating worktrees or queueing

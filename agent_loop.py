@@ -12,12 +12,40 @@ from pathlib import Path
 from typing import Any, Callable
 
 from llm_client import LLMClient
+from model_profiles import get_profile, resolve_model
 from local_tools import WorkspaceToolbox, truncate_text
 from roles import get_role
 from security import is_sensitive_file, redact_secrets, resolve_in_workdir, validate_workdir
 from worktree import collect_git_diff
 
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def _strip_think(text: str) -> str:
+    """Remove <think>...</think> blocks (also an unterminated leading one) from model output."""
+    if not text:
+        return ""
+    out = _THINK_RE.sub("", text)
+    if "<think>" in out:  # unterminated block: drop everything after the opening tag
+        out = out.split("<think>", 1)[0]
+    return out.strip()
+
+
+def _prompt_tools_block(tools: list[dict[str, Any]]) -> str:
+    lines = [
+        "You have these tools. To call one, reply with ONLY a block like:",
+        '<tool_call>{"name": "<tool name>", "arguments": {...}}</tool_call>',
+        "One call per block; after the tool result arrives, continue. When finished, answer in plain text without any block.",
+        "",
+        "Tools:",
+    ]
+    for t in tools:
+        fn = t.get("function", {})
+        lines.append(f"- {fn.get('name')}: {fn.get('description', '')}")
+        lines.append(f"  parameters (JSON schema): {json.dumps(fn.get('parameters', {}), ensure_ascii=False)}")
+    return "\n".join(lines)
 
 
 def _default_session_dir() -> Path:
@@ -29,7 +57,10 @@ def _default_session_dir() -> Path:
 
 def _parse_fallback_tool_calls(content: str) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
-    for match in _TOOL_CALL_TAG_RE.finditer(content or ""):
+    matches = list(_TOOL_CALL_TAG_RE.finditer(content or ""))
+    if not matches:
+        matches = list(_JSON_FENCE_RE.finditer(content or ""))
+    for match in matches:
         try:
             obj = json.loads(match.group(1))
             if isinstance(obj, dict) and "name" in obj:
@@ -158,6 +189,15 @@ def run_react_turn(
         else None
     )
     tools = toolbox.tool_schemas() if toolbox is not None else None
+    profile = get_profile(model)
+    send_messages: Any = messages
+    if tools and not profile.native_tools:
+        # Prompt-based tool calling: describe tools in the system message, do not send `tools=`.
+        prompt_tools = tools
+        tools = None
+        block = _prompt_tools_block(prompt_tools)
+    else:
+        block = ""
 
     steps_used = 0
     prompt_tokens = 0
@@ -185,13 +225,26 @@ def run_react_turn(
                 }
             )
 
-        resp = client.chat(model=model, messages=messages, tools=tools)
+        if block:
+            send_messages = [
+                {"role": "user", "content": f"Tool result ({m.get('tool_name', 'tool')}):\n{m.get('content', '')}"}
+                if m.get("role") == "tool"
+                else dict(m)
+                for m in messages
+            ]
+            if send_messages and send_messages[0].get("role") == "system":
+                send_messages[0]["content"] = f"{send_messages[0].get('content', '')}\n\n{block}"
+            else:
+                send_messages.insert(0, {"role": "system", "content": block})
+        resp = client.chat(model=model, messages=send_messages, tools=tools)
         prompt_tokens += int(resp.get("prompt_eval_count", 0))
         eval_tokens += int(resp.get("eval_count", 0))
 
         msg = resp.get("message") or {}
-        content = str(msg.get("content") or "")
-        tool_calls = _extract_tool_calls(msg)
+        raw_content = str(msg.get("content") or "")
+        tool_calls = _extract_tool_calls({**msg, "content": _strip_think(raw_content)} if "<think>" in raw_content else msg)
+        # Drop reasoning blocks; `message.thinking` is intentionally ignored (never stored in history).
+        content = _strip_think(raw_content)
 
         assistant_record: dict[str, Any] = {"role": "assistant", "content": content}
         if msg.get("tool_calls"):
@@ -322,14 +375,16 @@ class ExecutorEngine:
         default_max_steps: int | None = None,
     ) -> None:
         self.client = client or LLMClient()
-        self.default_model = default_model or os.environ.get(
-            "LOCAL_EXECUTOR_MODEL", "qwen3-coder-next-hpc"
-        )
+        self.default_model = default_model or resolve_model(None)
+        self._explicit_default = bool(default_model)
         self.default_max_steps = default_max_steps or int(
             os.environ.get("LOCAL_EXECUTOR_MAX_STEPS", "12")
         )
         self.sessions: dict[str, ExecutorSession] = {}
         self.session_dir = _default_session_dir()
+
+    def _model_for(self, role: str) -> str:
+        return self.default_model if self._explicit_default else resolve_model(role)
 
     def _audit_log(self, session_id: str, event: dict[str, Any]) -> None:
         try:
@@ -353,7 +408,7 @@ class ExecutorEngine:
     ) -> dict[str, Any]:
         root = validate_workdir(workdir)
         role_spec = get_role(role)
-        chosen_model = model or self.default_model
+        chosen_model = model or self._model_for(role_spec.name)
         eff_write = role_spec.allow_write
         eff_shell = role_spec.allow_shell and allow_shell
 
@@ -443,7 +498,7 @@ class ExecutorEngine:
     ) -> dict[str, Any]:
         root = validate_workdir(workdir) if workdir else None
         role_spec = get_role("researcher")
-        chosen_model = model or self.default_model
+        chosen_model = model or self._model_for("researcher")
 
         if session_id and session_id in self.sessions:
             session = self.sessions[session_id]
