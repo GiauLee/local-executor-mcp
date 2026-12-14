@@ -1,0 +1,12 @@
+# Add to ~/.ssh/config on your Laptop for 1-command dual SSH tunnel to HPC
+# Usage: ssh -N hpc-ai
+
+Host hpc-ai
+    HostName <hpc-ip-or-domain>
+    User <your-hpc-username>
+    Port 22
+    LocalForward 127.0.0.1:11434 127.0.0.1:11434
+    LocalForward 127.0.0.1:11435 127.0.0.1:11435
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+    ExitOnForwardFailure yes

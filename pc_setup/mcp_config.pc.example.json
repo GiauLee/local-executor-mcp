@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "local-executor": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/home/<your-pc-user>/local-executor-mcp/server.py"
+      ],
+      "env": {
+        "LOCAL_EXECUTOR_BACKEND": "ollama",
+        "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
+        "HPC_MONITOR_URL": "http://127.0.0.1:11435/health",
+        "LOCAL_EXECUTOR_MODEL": "qwen3-coder-next-hpc",
+        "LOCAL_EXECUTOR_CONCURRENCY": "1",
+        "LOCAL_EXECUTOR_MAX_STEPS": "12",
+        "LOCAL_EXECUTOR_TIMEOUT": "600"
+      }
+    }
+  }
+}
